@@ -2,7 +2,8 @@
 begin;
 create schema woe;
 revoke all on schema woe from public,anon,authenticated;
-create table woe.rooms(id uuid primary key default gen_random_uuid(),code text unique not null,host uuid not null,settings jsonb not null,phase text not null default 'lobby',round_no int not null default 0,deadline timestamptz,created_at timestamptz default now());
+create table woe.rooms(id uuid primary key default gen_random_uuid(),code text not null,host uuid not null,settings jsonb not null,phase text not null default 'lobby',round_no int not null default 0,deadline timestamptz,created_at timestamptz default now());
+create unique index woe_active_room_code_idx on woe.rooms(code) where phase <> 'finished';
 create table woe.members(room_id uuid references woe.rooms on delete cascade,uid uuid,nickname text not null,joined_at timestamptz default now(),primary key(room_id,uid));
 create table woe.rounds(room_id uuid references woe.rooms on delete cascade,n int,provider text not null check(provider in('mapillary','karta')),image_id text not null,sequence_id text,lat float8 not null check(lat between -90 and 90),lng float8 not null check(lng between -180 and 180),primary key(room_id,n));
 create table woe.guesses(room_id uuid,n int,uid uuid,lat float8 not null,lng float8 not null,distance_m float8 not null,score int not null check(score between 0 and 5000),primary key(room_id,n,uid),foreign key(room_id,n) references woe.rounds on delete cascade,foreign key(room_id,uid) references woe.members on delete cascade);
@@ -23,16 +24,16 @@ select * into r from woe.rooms where id=p_room for update;
 if r.phase='playing' and ((r.deadline is not null and clock_timestamp()>=r.deadline) or (select count(*) from woe.guesses where room_id=p_room and n=r.round_no)=(select count(*) from woe.members where room_id=p_room)) then
 update woe.rooms set phase='result',deadline=null where id=p_room;perform woe.bump(p_room);end if;end$$;
 create function public.woe_create(p_name text,p_settings jsonb) returns uuid language plpgsql security definer set search_path='' as $$
-declare rid uuid;c text;nr int;sec int;gr int;cap int;sc float8;begin
+declare rid uuid;c text;nr int;sec int;gr int;cap int;sc float8;code_start int:=floor(random()*900)::int;begin
 if auth.uid() is null or p_name is null or char_length(trim(p_name)) not between 1 and 24 then raise exception 'Invalid identity or nickname';end if;
 nr:=(p_settings->>'rounds')::int;sec:=(p_settings->>'seconds')::int;gr:=(p_settings->>'grace')::int;cap:=(p_settings->>'capacity')::int;sc:=(p_settings->>'scale')::float8;
 if nr is null or nr not in(3,5,10,15,20) or sec is null or (sec<>0 and sec not between 30 and 600) or gr is null or gr not between 5 and 60 or cap is null or cap not between 2 and 10 or sc is null or sc not between 100 and 20000000 or coalesce(char_length(p_settings->>'region'),0) not between 1 and 120 or jsonb_typeof(p_settings->'area') is distinct from 'object' or octet_length((p_settings->'area')::text)>1000 then raise exception 'Invalid settings';end if;
-for i in 1..10 loop c:=upper(substr(replace(gen_random_uuid()::text,'-',''),1,10));insert into woe.rooms(code,host,settings) values(c,auth.uid(),jsonb_build_object('rounds',nr,'seconds',sec,'grace',gr,'capacity',cap,'scale',sc,'region',p_settings->>'region','area',p_settings->'area')) on conflict(code) do nothing returning id into rid;exit when rid is not null;end loop;
-if rid is null then raise exception 'Cannot allocate room';end if;
+for i in 0..899 loop c:=(100+((code_start+i)%900))::text;insert into woe.rooms(code,host,settings) values(c,auth.uid(),jsonb_build_object('rounds',nr,'seconds',sec,'grace',gr,'capacity',cap,'scale',sc,'region',p_settings->>'region','area',p_settings->'area')) on conflict(code) where phase <> 'finished' do nothing returning id into rid;exit when rid is not null;end loop;
+if rid is null then raise exception 'All 3-digit room codes are in use';end if;
 insert into woe.members(room_id,uid,nickname) values(rid,auth.uid(),trim(p_name));insert into public.woe_events(room_id) values(rid);return rid;end$$;
 create function public.woe_join(p_code text,p_name text) returns uuid language plpgsql security definer set search_path='' as $$declare r woe.rooms%rowtype;begin
 if auth.uid() is null or p_name is null or char_length(trim(p_name)) not between 1 and 24 then raise exception 'Invalid identity or nickname';end if;
-select * into r from woe.rooms where code=upper(trim(p_code)) for update;if not found then raise exception 'Room not found';end if;
+select * into r from woe.rooms where code=upper(trim(p_code)) and phase <> 'finished' for update;if not found then raise exception 'Room not found';end if;
 if exists(select 1 from woe.members where room_id=r.id and uid=auth.uid()) then return r.id;end if;
 if r.phase<>'lobby' then raise exception 'Game already started';end if;if (select count(*) from woe.members where room_id=r.id)>=(r.settings->>'capacity')::int then raise exception 'Room full';end if;
 insert into woe.members(room_id,uid,nickname) values(r.id,auth.uid(),trim(p_name));perform woe.bump(r.id);return r.id;end$$;
