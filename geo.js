@@ -1,11 +1,11 @@
 'use strict';
 window.WOEGeo=(()=>{
 const cfg=window.WOE_CONFIG||{}, rad=Math.PI/180;
-const countriesURL='https://raw.githubusercontent.com/nvkelso/natural-earth-vector/master/geojson/ne_50m_admin_0_countries.geojson';
-const placesURL='https://raw.githubusercontent.com/nvkelso/natural-earth-vector/master/geojson/ne_50m_populated_places.geojson';
+const countriesURLs=Array.from({length:6},(_,i)=>'data/countries-'+(i+1)+'.json');
+const placesURL='data/places.json';
 const cache=new Map();
-async function json(url,opts={}){const controller=new AbortController(), timer=setTimeout(()=>controller.abort(),18000);try{const r=await fetch(url,{...opts,signal:controller.signal});if(!r.ok)throw Error('HTTP '+r.status);const j=await r.json();if(j.error||Number(j.status?.httpCode)>=400)throw Error(j.error?.message||j.status?.httpMessage||'API error');return j}finally{clearTimeout(timer)}}
-function cached(url){if(!cache.has(url))cache.set(url,json(url).catch(e=>{cache.delete(url);throw e}));return cache.get(url)}
+async function json(url,opts={}){const {timeoutMs=18000,...fetchOpts}=opts;const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),timeoutMs);try{const r=await fetch(url,{...fetchOpts,signal:controller.signal});if(!r.ok)throw Error('HTTP '+r.status);const j=await r.json();if(j.error||Number(j.status?.httpCode)>=400)throw Error(j.error?.message||j.status?.httpMessage||'API error');return j}catch(e){if(controller.signal.aborted)throw Error('通信がタイムアウトしました。再試行してください。');throw e}finally{clearTimeout(timer)}}
+function cached(url){if(!cache.has(url))cache.set(url,(async()=>{try{return await json(url,{timeoutMs:45000})}catch{return await json(url,{timeoutMs:45000})}})().catch(e=>{cache.delete(url);throw e}));return cache.get(url)}
 const list=j=>{const d=j?.result?.data??j?.data;return Array.isArray(d)?d:[]};
 function distance(a,b){const h=Math.sin((b.lat-a.lat)*rad/2)**2+Math.cos(a.lat*rad)*Math.cos(b.lat*rad)*Math.sin((b.lng-a.lng)*rad/2)**2;return 12742000*Math.asin(Math.sqrt(Math.min(1,Math.max(0,h))))}
 function valid(p){return p&&p.lat!=null&&p.lng!=null&&Number.isFinite(+p.lat)&&Number.isFinite(+p.lng)&&Math.abs(+p.lat)<=90&&Math.abs(+p.lng)<=180}
@@ -15,7 +15,7 @@ const inPoly=(p,poly)=>inRing(p,poly[0])&&!poly.slice(1).some(r=>inRing(p,r));
 function bbox(poly){let x=180,y=90,X=-180,Y=-90;for(const [lng,lat] of poly[0]){x=Math.min(x,lng);X=Math.max(X,lng);y=Math.min(y,lat);Y=Math.max(Y,lat)}return [x,y,X,Y]}
 const iso=f=>{const p=f.properties;return [p.ADM0_A3,p.ISO_A3,p.SOV_A3].find(s=>/^[A-Z]{3}$/.test(s||'')&&s!=='-99')||''};
 const name=f=>f.properties.NAME_JA||f.properties.NAME||f.properties.shapeName||f.properties.ADMIN||'不明';
-async function countries(){return (await cached(countriesURL)).features.filter(f=>polys(f).length&&f.properties.CONTINENT!=='Antarctica')}
+async function countries(){const parts=await Promise.all(countriesURLs.map(cached));return parts.flatMap(p=>p.features).filter(f=>polys(f).length&&f.properties.CONTINENT!=='Antarctica')}
 async function boundaries(code,level){if(!/^[A-Z]{3}$/.test(code)||![1,2].includes(level))throw Error('Invalid boundary');const m=await cached('https://www.geoboundaries.org/api/current/gbOpen/'+code+'/ADM'+level+'/');if(!m.simplifiedGeometryGeoJSON)throw Error('行政区データなし');const u=m.simplifiedGeometryGeoJSON.replace(/^https:\/\/github\.com\/([^/]+)\/([^/]+)\/raw\//,'https://raw.githubusercontent.com/$1/$2/');return (await cached(u)).features.filter(f=>polys(f).length)}
 const featureKey=f=>String(f.properties.shapeID||f.properties.shapeName||name(f));
 function region(features,label,world=false){const entries=features.flatMap(polys).map(poly=>{const b=bbox(poly);return {poly,b,w:Math.max(0,(b[2]-b[0])*(b[3]-b[1])*Math.cos((b[1]+b[3])*rad/2))}}).filter(x=>x.w>0);if(!entries.length)throw Error('出題範囲の境界がありません');const bounds=entries.reduce((a,e)=>[Math.min(a[0],e.b[0]),Math.min(a[1],e.b[1]),Math.max(a[2],e.b[2]),Math.max(a[3],e.b[3])],[180,90,-180,-90]);const diag=distance({lng:bounds[0],lat:bounds[1]},{lng:bounds[2],lat:bounds[3]});return {entries,bounds,label,scale:world?2000000:Math.max(100,Math.min(2000000,Math.round(diag*.12))),contains(p){return entries.some(e=>p.lng>=e.b[0]&&p.lng<=e.b[2]&&p.lat>=e.b[1]&&p.lat<=e.b[3]&&inPoly(p,e.poly))}}}
